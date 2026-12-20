@@ -1,0 +1,310 @@
+# ─── docker-compose.staging.yml ───────────────────────────────────────────────
+# Staging stack: mirrors docker-compose.prod.yml (same services, same
+# `production` build stage, same commands) with its own data, names and ports.
+#
+# !! SAFETY: staging must never cause real-world side effects.
+#    No real SMS, no real payment, no real shipment, no email to real customers.
+#    .env.staging must contain ONLY sandbox/test credentials. The values under
+#    `x-staging-safety` below override .env.staging on purpose; do not loosen
+#    them to "just test one thing". Email is NOT forced: point EMAIL_* at a
+#    sandbox inbox. Never restore a production DB dump here without removing
+#    real phone numbers and emails first.
+#
+# Usage (from the repo root; --env-file is REQUIRED, see below):
+#   cp .env.staging.example .env.staging      # then fill it in
+#   docker compose --env-file .env.staging -f docker-compose.staging.yml up --build -d
+#   docker compose --env-file .env.staging -f docker-compose.staging.yml down
+#
+# Every later deploy: scripts/rolling-deploy.sh staging   (see docs/deployment.md)
+#
+# Why --env-file: `env_file:` only sets variables INSIDE containers. The
+# ${STAGING_*} values below are filled in by Compose itself, which without
+# --env-file would read `.env` (possibly another environment's) instead.
+#
+# PLACEHOLDERS: staging.pasargad.com / api.staging.pasargad.com are not working
+# defaults. Set the real hostnames in .env.staging, and put a TLS reverse proxy
+# in front of the two published ports.
+#
+# KEEP IN SYNC with docker-compose.prod.yml.
+
+# Without this, the project name is the directory name, the SAME as dev and prod:
+# `up` here would replace their `db`, `backend`, ... containers and overwrite
+# their image tags, whatever the container_name values say.
+name: pasargad-staging
+
+x-staging-safety: &staging-safety
+  DJANGO_SETTINGS_MODULE: core.settings.production
+  ZARINPAL_SANDBOX: "True"
+  ZIBAL_MERCHANT_ID: zibal          # Zibal's literal test-mode merchant value
+  IDPAY_SANDBOX: "True"
+  SNAPBOX_SANDBOX: "True"
+  ALOPEYK_API_KEY: ""               # AloPeyk has no confirmed sandbox
+  SMS_PROVIDER_CLASS: notifications.sms.console.ConsoleSMSProvider  # logs only
+  ENVIRONMENT: staging              # Sentry tag; the code default is "production"
+
+services:
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  db:
+    image: postgres:15
+    container_name: backend_db_staging
+    restart: unless-stopped
+    volumes:
+      - postgres_data_staging:/var/lib/postgresql/data/
+    env_file:
+      - .env.staging                # supplies POSTGRES_DB / USER / PASSWORD
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ───────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7
+    container_name: backend_redis_staging
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Release step: runs once, before any backend replica starts ──────────────
+  # Migrations must not run inside each replica: two would migrate at once.
+  migrate:
+    build:
+      context: ./backend
+      target: production
+    restart: "no"
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+             python manage.py collectstatic --noinput"
+    volumes:
+      - static_volume_staging:/app/staticfiles
+      - media_volume_staging:/app/media
+    env_file:
+      - .env.staging
+    environment: *staging-safety
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ── Django backend — Daphne ASGI (HTTP + WebSocket), replicated ─────────────
+  # No container_name and no host port: either one would prevent a second replica.
+  # Deploy with scripts/rolling-deploy.sh staging (docs/deployment.md).
+  backend:
+    build:
+      context: ./backend
+      target: production
+    restart: unless-stopped
+    command: daphne -b 0.0.0.0 -p 8000 core.asgi:application
+    deploy:
+      replicas: 2
+    volumes:
+      - static_volume_staging:/app/staticfiles
+      - media_volume_staging:/app/media
+    env_file:
+      - .env.staging
+    environment: *staging-safety
+    healthcheck:
+      test: ["CMD", "python", "healthcheck.py"]
+      interval: 3s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # ── Celery worker ───────────────────────────────────────────────────────────
+  celery_worker:
+    build:
+      context: ./backend
+      target: production
+    container_name: backend_celery_worker_staging
+    restart: unless-stopped
+    command: celery -A core worker --loglevel=info --concurrency=4
+    volumes:
+      - media_volume_staging:/app/media
+    env_file:
+      - .env.staging
+    environment: *staging-safety
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # ── Celery beat ─────────────────────────────────────────────────────────────
+  celery_beat:
+    build:
+      context: ./backend
+      target: production
+    container_name: backend_celery_beat_staging
+    restart: unless-stopped
+    command: celery -A core beat --loglevel=info --scheduler django_celery_beat.schedulers:DatabaseScheduler
+    env_file:
+      - .env.staging
+    environment: *staging-safety
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # ── Backup worker: runs core.tasks.backup_database (docs/backups.md) ────────
+  backup:
+    build:
+      context: ./backend
+      target: backup
+    container_name: backend_backup_staging
+    restart: unless-stopped
+    command: celery -A core worker -Q backup --concurrency=1 -n backup@%h --loglevel=info
+    stop_grace_period: 11m          # let a running dump finish
+    volumes:
+      - ./scripts/backup-db.sh:/backup-db.sh:ro
+      - ./scripts/restore-db.sh:/restore-db.sh:ro
+      # A named volume by default. BACKUP_LOCAL_DIR=/path puts it on another disk.
+      - ${BACKUP_LOCAL_DIR:-backup_storage_staging}:/backups
+    env_file:
+      - .env.staging
+    environment: *staging-safety
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # ── React / Nginx ───────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # Baked into the bundle: rebuild after changing any of these. Required,
+        # so a staging build can never silently call another environment's API.
+        VITE_SITE_URL: ${STAGING_SITE_URL:?run with --env-file .env.staging}
+        VITE_API_BASE_URL: ${STAGING_API_URL:?run with --env-file .env.staging}
+        VITE_WS_URL: ${STAGING_WS_URL:?run with --env-file .env.staging}
+        VITE_ALLOW_INDEXING: ""     # staging is never crawlable (ADR 0004)
+        VITE_SITEMAP_URL: ""
+        VITE_SENTRY_DSN: ${STAGING_VITE_SENTRY_DSN:-}   # empty = browser error tracking off
+        VITE_ENVIRONMENT: staging                       # never "production" here
+        VITE_PLAUSIBLE_DOMAIN: ${STAGING_PLAUSIBLE_DOMAIN:-}   # e.g. staging.pasargad.com; never the prod name
+    restart: unless-stopped
+    volumes:
+      - static_volume_staging:/app/staticfiles:ro
+      - media_volume_staging:/app/media:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      - backend
+
+  # ── Plausible analytics (docs/analytics.md) ─────────────────────────────────
+  # Its own Postgres and ClickHouse: never point it at this project's `db`.
+  # Events arrive through the proxy at /stats/api/event. The dashboard is bound
+  # to loopback only (SSH tunnel). Versions follow plausible/community-edition v3.2.1.
+  plausible_db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    volumes:
+      - plausible_db_data_staging:/var/lib/postgresql/data
+    environment:
+      POSTGRES_PASSWORD: postgres   # upstream default; reachable only on the Compose network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 1m
+
+  plausible_events_db:
+    image: clickhouse/clickhouse-server:24.12-alpine
+    restart: unless-stopped
+    volumes:
+      - plausible_event_data_staging:/var/lib/clickhouse
+      - plausible_event_logs_staging:/var/log/clickhouse-server
+      - ./deploy/plausible/clickhouse/logs.xml:/etc/clickhouse-server/config.d/logs.xml:ro
+      - ./deploy/plausible/clickhouse/ipv4-only.xml:/etc/clickhouse-server/config.d/ipv4-only.xml:ro
+      - ./deploy/plausible/clickhouse/low-resources.xml:/etc/clickhouse-server/config.d/low-resources.xml:ro
+      - ./deploy/plausible/clickhouse/default-profile-low-resources-overrides.xml:/etc/clickhouse-server/users.d/default-profile-low-resources-overrides.xml:ro
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    environment:
+      - CLICKHOUSE_SKIP_USER_SETUP=1
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 -O - http://127.0.0.1:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 1m
+
+  plausible:
+    image: ghcr.io/plausible/community-edition:v3.2.1
+    restart: unless-stopped
+    command: sh -c "/entrypoint.sh db createdb && /entrypoint.sh db migrate && /entrypoint.sh run"
+    depends_on:
+      plausible_db:
+        condition: service_healthy
+      plausible_events_db:
+        condition: service_healthy
+    volumes:
+      - plausible_data_staging:/var/lib/plausible
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    environment:
+      TMPDIR: /var/lib/plausible/tmp
+      BASE_URL: ${PLAUSIBLE_BASE_URL:-http://localhost:8101}
+      # No `:?` here: a missing key must stop only Plausible, not every compose command.
+      SECRET_KEY_BASE: ${PLAUSIBLE_SECRET_KEY_BASE:-}
+    ports:
+      - "127.0.0.1:8101:8000"
+
+  # ── Reverse proxy — the only published ports ────────────────────────────────
+  # Stays up during deploys; the script changes which replicas it routes to.
+  proxy:
+    image: nginx:1.28-alpine      # >= 1.27.3 is required for `server ... resolve`
+    container_name: proxy_staging
+    restart: unless-stopped
+    command: >
+      sh -c "mkdir -p /etc/nginx/upstreams &&
+             cp /etc/nginx/pasargad/default-upstreams/*.conf /etc/nginx/upstreams/ &&
+             exec nginx -c /etc/nginx/pasargad/nginx.conf -g 'daemon off;'"
+    volumes:
+      - ./deploy/proxy:/etc/nginx/pasargad:ro
+    ports:
+      - "${STAGING_BACKEND_BIND:-127.0.0.1:8100}:8000"
+      - "${STAGING_FRONTEND_BIND:-127.0.0.1:8180}:80"
+
+volumes:
+  postgres_data_staging:
+  static_volume_staging:
+  media_volume_staging:
+  backup_storage_staging:
+  plausible_db_data_staging:
+  plausible_event_data_staging:
+  plausible_event_logs_staging:
+  plausible_data_staging:
+
+networks:
+  default:
+    name: pasargad_staging_network

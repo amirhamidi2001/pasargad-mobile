@@ -1,0 +1,278 @@
+# ─── docker-compose.prod.yml ──────────────────────────────────────────────────
+# Production stack: Daphne ASGI, Nginx, no source mounts, prod settings.
+#
+# Usage:
+#   first start:  docker compose --env-file .env.prod -f docker-compose.prod.yml up --build -d
+#   every deploy: scripts/rolling-deploy.sh prod      (see docs/deployment.md)
+#
+# Prerequisites on server:
+#   - .env.prod is populated with real secrets
+#   - TLS termination is handled by a reverse proxy (nginx, Caddy, etc.)
+#     OR SECURE_SSL_REDIRECT=False is set if terminating upstream
+
+services:
+
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  db:
+    image: postgres:15
+    container_name: backend_db_prod
+    restart: unless-stopped
+    volumes:
+      - postgres_data_prod:/var/lib/postgresql/data/
+    env_file:
+      - .env.prod
+    environment:
+      POSTGRES_DB: ${DATABASE_NAME}
+      POSTGRES_USER: ${DATABASE_USER}
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD}
+    # Do NOT expose port 5432 to the host in production
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DATABASE_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ───────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7
+    container_name: backend_redis_prod
+    restart: unless-stopped
+    # No host port binding — only reachable from other containers
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Release step: runs once, before any backend replica starts ──────────────
+  # Migrations must not run inside each replica: two would migrate at once.
+  migrate:
+    build:
+      context: ./backend
+      target: production
+    restart: "no"
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+             python manage.py collectstatic --noinput"
+    volumes:
+      - static_volume_prod:/app/staticfiles
+      - media_volume_prod:/app/media
+    env_file:
+      - .env.prod
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ── Django backend — Daphne ASGI (HTTP + WebSocket), replicated ─────────────
+  # No container_name and no host port: either one would prevent a second replica.
+  # Deploy with scripts/rolling-deploy.sh prod (docs/deployment.md).
+  backend:
+    build:
+      context: ./backend
+      target: production
+    restart: unless-stopped
+    command: daphne -b 0.0.0.0 -p 8000 core.asgi:application
+    deploy:
+      replicas: 2
+    volumes:
+      - static_volume_prod:/app/staticfiles
+      - media_volume_prod:/app/media
+    env_file:
+      - .env.prod
+    healthcheck:
+      test: ["CMD", "python", "healthcheck.py"]
+      interval: 3s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # ── Celery worker — processes queued background tasks ──────────────────────
+  # --concurrency=4 is a reasonable starting point, not a permanently-correct
+  # value — tune based on actual task volume/server resources once this
+  # project has real production traffic to observe.
+  celery_worker:
+    build:
+      context: ./backend
+      target: production
+    container_name: backend_celery_worker_prod
+    restart: unless-stopped
+    command: celery -A core worker --loglevel=info --concurrency=4
+    volumes:
+      - media_volume_prod:/app/media
+    env_file:
+      - .env.prod
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # ── Celery beat — schedules periodic tasks ──────────────────────────────────
+  celery_beat:
+    build:
+      context: ./backend
+      target: production
+    container_name: backend_celery_beat_prod
+    restart: unless-stopped
+    command: celery -A core beat --loglevel=info --scheduler django_celery_beat.schedulers:DatabaseScheduler
+    env_file:
+      - .env.prod
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # ── Backup worker: runs core.tasks.backup_database (docs/backups.md) ────────
+  backup:
+    build:
+      context: ./backend
+      target: backup
+    container_name: backend_backup_prod
+    restart: unless-stopped
+    command: celery -A core worker -Q backup --concurrency=1 -n backup@%h --loglevel=info
+    stop_grace_period: 11m          # let a running dump finish
+    volumes:
+      - ./scripts/backup-db.sh:/backup-db.sh:ro
+      - ./scripts/restore-db.sh:/restore-db.sh:ro
+      # A named volume by default. BACKUP_LOCAL_DIR=/path puts it on another disk.
+      - ${BACKUP_LOCAL_DIR:-backup_storage_prod}:/backups
+    env_file:
+      - .env.prod
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # ── React / Nginx — pre-built static assets ─────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_SITE_URL: ${VITE_SITE_URL:-}   # public https origin for canonical/OG URLs
+        # robots.txt is "Disallow: /" unless this is exactly "true": set it ONLY for the real
+        # production site, never for staging/preview (needs a real https VITE_SITE_URL).
+        VITE_ALLOW_INDEXING: ${VITE_ALLOW_INDEXING:-}
+        VITE_SITEMAP_URL: ${VITE_SITEMAP_URL:-}   # optional; default <VITE_SITE_URL>/sitemap.xml
+        VITE_SENTRY_DSN: ${VITE_SENTRY_DSN:-}     # browser error tracking; empty = off
+        VITE_ENVIRONMENT: ${VITE_ENVIRONMENT:-production}
+        VITE_PLAUSIBLE_DOMAIN: ${VITE_PLAUSIBLE_DOMAIN:-}   # e.g. pasargad.com; empty = no analytics
+      # Uses the final nginx stage in frontend/Dockerfile (no "target" needed —
+      # the last FROM in a multi-stage file is the default build target)
+    restart: unless-stopped
+    volumes:
+      - static_volume_prod:/app/staticfiles:ro   # serve Django static files
+      - media_volume_prod:/app/media:ro           # serve Django media files
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 3s
+      timeout: 3s
+      retries: 5
+    depends_on:
+      - backend
+
+  # ── Plausible analytics (docs/analytics.md) ─────────────────────────────────
+  # Its own Postgres and ClickHouse: never point it at this project's `db`.
+  # Events arrive through the proxy at /stats/api/event. The dashboard is bound
+  # to loopback only (SSH tunnel). Versions follow plausible/community-edition v3.2.1.
+  plausible_db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    volumes:
+      - plausible_db_data_prod:/var/lib/postgresql/data
+    environment:
+      POSTGRES_PASSWORD: postgres   # upstream default; reachable only on the Compose network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 1m
+
+  plausible_events_db:
+    image: clickhouse/clickhouse-server:24.12-alpine
+    restart: unless-stopped
+    volumes:
+      - plausible_event_data_prod:/var/lib/clickhouse
+      - plausible_event_logs_prod:/var/log/clickhouse-server
+      - ./deploy/plausible/clickhouse/logs.xml:/etc/clickhouse-server/config.d/logs.xml:ro
+      - ./deploy/plausible/clickhouse/ipv4-only.xml:/etc/clickhouse-server/config.d/ipv4-only.xml:ro
+      - ./deploy/plausible/clickhouse/low-resources.xml:/etc/clickhouse-server/config.d/low-resources.xml:ro
+      - ./deploy/plausible/clickhouse/default-profile-low-resources-overrides.xml:/etc/clickhouse-server/users.d/default-profile-low-resources-overrides.xml:ro
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    environment:
+      - CLICKHOUSE_SKIP_USER_SETUP=1
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 -O - http://127.0.0.1:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 1m
+
+  plausible:
+    image: ghcr.io/plausible/community-edition:v3.2.1
+    restart: unless-stopped
+    command: sh -c "/entrypoint.sh db createdb && /entrypoint.sh db migrate && /entrypoint.sh run"
+    depends_on:
+      plausible_db:
+        condition: service_healthy
+      plausible_events_db:
+        condition: service_healthy
+    volumes:
+      - plausible_data_prod:/var/lib/plausible
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    environment:
+      TMPDIR: /var/lib/plausible/tmp
+      BASE_URL: ${PLAUSIBLE_BASE_URL:-http://localhost:8001}
+      # No `:?` here: a missing key must stop only Plausible, not every compose command.
+      SECRET_KEY_BASE: ${PLAUSIBLE_SECRET_KEY_BASE:-}
+    ports:
+      - "127.0.0.1:8001:8000"
+
+  # ── Reverse proxy — the only published ports ────────────────────────────────
+  # Stays up during deploys; the script changes which replicas it routes to.
+  proxy:
+    image: nginx:1.28-alpine      # >= 1.27.3 is required for `server ... resolve`
+    container_name: proxy_prod
+    restart: unless-stopped
+    command: >
+      sh -c "mkdir -p /etc/nginx/upstreams &&
+             cp /etc/nginx/pasargad/default-upstreams/*.conf /etc/nginx/upstreams/ &&
+             exec nginx -c /etc/nginx/pasargad/nginx.conf -g 'daemon off;'"
+    volumes:
+      - ./deploy/proxy:/etc/nginx/pasargad:ro
+    ports:
+      - "8000:8000"
+      - "80:80"
+
+volumes:
+  postgres_data_prod:
+  static_volume_prod:
+  media_volume_prod:
+  backup_storage_prod:
+  plausible_db_data_prod:
+  plausible_event_data_prod:
+  plausible_event_logs_prod:
+  plausible_data_prod:
