@@ -20,6 +20,7 @@ from shop.models import ProductVariant, StockMovement
 
 from .models import Order, OrderItem
 from .services.pricing import PricingError, calculate_order_totals
+from drf_spectacular.utils import extend_schema_field
 
 # ─── Read serializers ─────────────────────────────────────────────────────────
 
@@ -55,6 +56,7 @@ class OrderSerializer(serializers.ModelSerializer):
     shipping_address_display = serializers.CharField(read_only=True)
     shipment = serializers.SerializerMethodField()
 
+    @extend_schema_field(ShipmentSerializer(allow_null=True))
     def get_shipment(self, obj):
         # Shipment is a Task 7.2.2.1 OneToOneField from Order — most
         # orders won't have one yet (not booked/dispatched), so accessing
@@ -683,5 +685,5 @@ class OrderListSerializer(serializers.ModelSerializer):
             "created_at",
         ]
 
-    def get_item_count(self, obj):
+    def get_item_count(self, obj) -> int:
         return obj.items.count()

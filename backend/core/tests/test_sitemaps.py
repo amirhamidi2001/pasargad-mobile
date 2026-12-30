@@ -52,30 +52,19 @@ class TestDomainAndProtocol:
 
     def test_honours_a_path_prefix_like_every_other_use_of_the_setting(self, settings):
         settings.FRONTEND_URL = "https://pasargad.example/shop/"
-        assert (
-            Pages().get_urls()[0]["location"] == "https://pasargad.example/shop/page/a"
-        )
+        assert Pages().get_urls()[0]["location"] == "https://pasargad.example/shop/page/a"
 
     def test_port_is_kept(self, settings):
         settings.FRONTEND_URL = "https://pasargad.example:8443"
         assert (
-            Pages()
-            .get_urls()[0]["location"]
-            .startswith("https://pasargad.example:8443/")
+            Pages().get_urls()[0]["location"].startswith("https://pasargad.example:8443/")
         )
 
 
 class TestMisconfiguration:
     @pytest.mark.parametrize(
         "bad",
-        [
-            "",
-            None,
-            "pasargad.example",
-            "//pasargad.example",
-            "ftp://pasargad.example",
-            "https://",
-        ],
+        ["", None, "pasargad.example", "//pasargad.example", "ftp://pasargad.example", "https://"],
     )
     def test_fails_loudly_instead_of_emitting_broken_urls(self, settings, bad):
         settings.FRONTEND_URL = bad

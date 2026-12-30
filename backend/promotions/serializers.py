@@ -4,6 +4,7 @@ from core.images import image_variant_url
 from shop.models import Product
 
 from .models import FlashSale
+from drf_spectacular.utils import extend_schema_field
 
 # How many product summaries to embed per sale. A sale can cover hundreds of
 # products and the homepage only needs a taste; the full list is a filtered
@@ -20,7 +21,7 @@ class FlashSaleProductSerializer(serializers.ModelSerializer):
         model = Product
         fields = ("id", "name", "slug", "price", "thumbnail_url")
 
-    def get_thumbnail_url(self, obj):
+    def get_thumbnail_url(self, obj) -> str | None:
         # Flash-sale product cards are card-sized -> MEDIUM variant.
         request = self.context.get("request")
         if not request:
@@ -50,6 +51,7 @@ class ActiveFlashSaleSerializer(serializers.ModelSerializer):
             "products",
         )
 
+    @extend_schema_field(FlashSaleProductSerializer(many=True))
     def get_products(self, obj):
         preview = obj.products.order_by("id")[:PRODUCT_PREVIEW_LIMIT]
         return FlashSaleProductSerializer(preview, many=True, context=self.context).data

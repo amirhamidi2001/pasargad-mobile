@@ -15,7 +15,7 @@ export const OG_LOCALE = 'fa_IR';
 export const DEFAULT_OG_IMAGE_PATH = '/og-default.jpg';
 export const DEFAULT_OG_IMAGE_WIDTH = 1200;
 export const DEFAULT_OG_IMAGE_HEIGHT = 630;
-export const DEFAULT_TITLE = `${STORE_NAME} | فروشگاه آنلاین لوازم آرایشی و بهداشتی`;
+export const DEFAULT_TITLE = `${STORE_NAME} | فروشگاه آنلاین لوازم جانبی موبایل`;
 
 export const DEFAULT_DESCRIPTION =
   `${STORE_NAME}؛ مرجع خرید آنلاین لوازم آرایشی، محصولات مراقبت از پوست و مو و ` +
